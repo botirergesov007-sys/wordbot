@@ -129,15 +129,19 @@ jobs:
                   List<Letter> out = new ArrayList<>();
                   if (cx - r < 0 || cx + r > sw || cy + r > sh) return out;
                   boolean[] seen = new boolean[s * s];
-                  int light = 0, total = 0;
+                  int light = 0, dim = 0, total = 0;
+                  int[] grays = new int[s * s];
                   for (int y = 0; y < s; y++) for (int x = 0; x < s; x++) {
                       int c = px[(cy - r + y) * sw + cx - r + x];
                       int gray = (((c >> 16) & 255) * 30 + ((c >> 8) & 255) * 59 + (c & 255) * 11) / 100;
                       boolean inside = (x - r) * (x - r) + (y - r) * (y - r) < 0.9f * r * r;
-                      if (inside) { total++; if (gray > 150) light++; }
-                      seen[y * s + x] = !(inside && gray < 60);   // false = қара пиксель
+                      if (inside) { total++; if (gray > 150) light++; if (gray < 100) dim++; }
+                      grays[y * s + x] = inside ? gray : -1;
                   }
-                  if (light < total * 0.6f) return out;           // ойын экраны емес
+                  boolean darkTheme = dim >= total * 0.6f;        // қара дөңгелек, ақ әріптер
+                  if (!darkTheme && light < total * 0.6f) return out;   // ойын экраны емес
+                  for (int i = 0; i < s * s; i++)                 // false = әріп пикселі
+                      seen[i] = !(grays[i] >= 0 && (darkTheme ? grays[i] > 210 : grays[i] < 60));
                   for (int i = 0; i < s * s; i++) {
                       if (seen[i]) continue;
                       List<Integer> comp = fill(seen, s, s, i);
