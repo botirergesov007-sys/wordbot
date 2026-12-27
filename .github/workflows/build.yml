@@ -1,0 +1,367 @@
+name: APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write sources
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'FILE_END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FILE_END
+          mkdir -p .
+          cat > build.gradle <<'FILE_END'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          FILE_END
+          mkdir -p app
+          cat > app/build.gradle <<'FILE_END'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'kz.wordbot'
+              compileSdk 34
+              defaultConfig { applicationId 'kz.wordbot'; minSdk 30; targetSdk 34; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          FILE_END
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FILE_END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="WordBot">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BotService" android:exported="false"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/bot"/>
+              </service>
+            </application>
+          </manifest>
+          FILE_END
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/bot.xml <<'FILE_END'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"/>
+          FILE_END
+          mkdir -p app/src/main/java/kz/wordbot
+          cat > app/src/main/java/kz/wordbot/Recognizer.java <<'FILE_END'
+          package kz.wordbot;
+          import java.util.*;
+
+          public class Recognizer {
+              static final int W = 24, H = 32;
+              static class Glyph { boolean[] p = new boolean[W * H]; float aspect; int holes; }
+              static class Letter { char c; int x, y; Letter(char c, int x, int y) { this.c = c; this.x = x; this.y = y; } }
+              final List<Glyph> glyphs = new ArrayList<>();
+              final StringBuilder chars = new StringBuilder();
+
+              void addTemplate(char c, boolean[] mask, int w, int h) {
+                  int x0 = w, x1 = -1, y0 = h, y1 = -1;
+                  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (mask[y * w + x]) {
+                      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+                  }
+                  if (x1 < 0) return;
+                  int cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                  boolean[] cut = new boolean[cw * ch];
+                  for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) cut[y * cw + x] = mask[(y + y0) * w + x + x0];
+                  glyphs.add(normalize(cut, cw, ch));
+                  chars.append(c);
+              }
+
+              static Glyph normalize(boolean[] m, int w, int h) {
+                  Glyph g = new Glyph();
+                  g.aspect = (float) w / h;
+                  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+                      g.p[y * W + x] = m[(y * h / H) * w + x * w / W];
+                  // тұйық тесіктер саны (O, P = 1, B = 2)
+                  int pw = w + 2, ph = h + 2;
+                  boolean[] seen = new boolean[pw * ph];
+                  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) seen[(y + 1) * pw + x + 1] = m[y * w + x];
+                  fill(seen, pw, ph, 0);
+                  for (int i = 0; i < seen.length; i++)
+                      if (!seen[i] && fill(seen, pw, ph, i).size() > w * h / 100) g.holes++;
+                  return g;
+              }
+
+              static List<Integer> fill(boolean[] seen, int w, int h, int start) {
+                  List<Integer> out = new ArrayList<>();
+                  seen[start] = true;
+                  out.add(start);
+                  for (int k = 0; k < out.size(); k++) {
+                      int i = out.get(k), x = i % w, y = i / w;
+                      int[] next = { x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1 };
+                      for (int n : next) if (n >= 0 && !seen[n]) { seen[n] = true; out.add(n); }
+                  }
+                  return out;
+              }
+
+              char match(Glyph g) {
+                  if (g.aspect < 0.3f) return 'I';
+                  char best = '?';
+                  float bestScore = 1e9f;
+                  for (int t = 0; t < glyphs.size(); t++) {
+                      Glyph o = glyphs.get(t);
+                      int diff = 0;
+                      for (int i = 0; i < W * H; i++) if (g.p[i] != o.p[i]) diff++;
+                      float s = (float) diff / (W * H) + 0.25f * Math.abs(g.aspect - o.aspect) + 0.15f * Math.abs(g.holes - o.holes);
+                      if (s < bestScore) { bestScore = s; best = chars.charAt(t); }
+                  }
+                  return best;
+              }
+
+              // px: бүкіл экран (ARGB)
+              List<Letter> read(int[] px, int sw, int sh) {
+                  int cx = (int) (0.494f * sw), cy = (int) (0.768f * sh), r = (int) (0.33f * sw), s = 2 * r;
+                  List<Letter> out = new ArrayList<>();
+                  if (cx - r < 0 || cx + r > sw || cy + r > sh) return out;
+                  boolean[] seen = new boolean[s * s];
+                  int light = 0, total = 0;
+                  for (int y = 0; y < s; y++) for (int x = 0; x < s; x++) {
+                      int c = px[(cy - r + y) * sw + cx - r + x];
+                      int gray = (((c >> 16) & 255) * 30 + ((c >> 8) & 255) * 59 + (c & 255) * 11) / 100;
+                      boolean inside = (x - r) * (x - r) + (y - r) * (y - r) < 0.9f * r * r;
+                      if (inside) { total++; if (gray > 150) light++; }
+                      seen[y * s + x] = !(inside && gray < 60);   // false = қара пиксель
+                  }
+                  if (light < total * 0.6f) return out;           // ойын экраны емес
+                  for (int i = 0; i < s * s; i++) {
+                      if (seen[i]) continue;
+                      List<Integer> comp = fill(seen, s, s, i);
+                      int x0 = s, x1 = 0, y0 = s, y1 = 0;
+                      for (int p : comp) {
+                          x0 = Math.min(x0, p % s); x1 = Math.max(x1, p % s);
+                          y0 = Math.min(y0, p / s); y1 = Math.max(y1, p / s);
+                      }
+                      int w = x1 - x0 + 1, h = y1 - y0 + 1;
+                      if (h <= 0.18f * r || h >= 0.6f * r) continue;
+                      boolean[] m = new boolean[w * h];
+                      for (int p : comp) m[(p / s - y0) * w + p % s - x0] = true;
+                      out.add(new Letter(match(normalize(m, w, h)), cx - r + (x0 + x1) / 2, cy - r + (y0 + y1) / 2));
+                  }
+                  return out;
+              }
+          }
+          FILE_END
+          mkdir -p app/src/main/java/kz/wordbot
+          cat > app/src/main/java/kz/wordbot/BotService.java <<'FILE_END'
+          package kz.wordbot;
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.graphics.*;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.Button;
+          import android.widget.Toast;
+          import java.io.*;
+          import java.util.*;
+
+          public class BotService extends AccessibilityService {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Recognizer rec = new Recognizer();
+              private final List<String> words = new ArrayList<>();
+              private final Set<String> tried = new HashSet<>();
+              private final ArrayDeque<String> batch = new ArrayDeque<>();
+              private List<Recognizer.Letter> letters;
+              private String key = "";
+              private Button button;
+              private boolean running;
+              private int run;   // ескі циклдарды тоқтату үшін
+
+              @Override
+              protected void onServiceConnected() {
+                  for (String family : new String[] { "sans-serif", "sans-serif-medium", "sans-serif-condensed" }) {
+                      Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      p.setTypeface(Typeface.create(family, Typeface.BOLD));
+                      p.setTextSize(140);
+                      for (char c = 'A'; c <= 'Z'; c++) {
+                          Bitmap b = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888);
+                          new Canvas(b).drawText(String.valueOf(c), 30, 160, p);
+                          int[] px = new int[40000];
+                          b.getPixels(px, 0, 200, 0, 0, 200, 200);
+                          boolean[] m = new boolean[40000];
+                          for (int i = 0; i < 40000; i++) m[i] = (px[i] >>> 24) > 127;
+                          rec.addTemplate(c, m, 200, 200);
+                      }
+                  }
+                  Set<String> unique = new LinkedHashSet<>();
+                  for (String file : new String[] { "common.txt", "all.txt" }) {
+                      try (BufferedReader in = new BufferedReader(new InputStreamReader(getAssets().open(file)))) {
+                          String line;
+                          while ((line = in.readLine()) != null) {
+                              String w = line.trim().toUpperCase(Locale.ROOT);
+                              if (w.length() >= 3) unique.add(w);
+                          }
+                      } catch (IOException e) {
+                          toast("Сөздік оқылмады");
+                      }
+                  }
+                  words.addAll(unique);
+
+                  button = new Button(this);
+                  button.setText("▶");
+                  button.setOnClickListener(v -> toggle());
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                          160, 140, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.LEFT;
+                  lp.y = getResources().getDisplayMetrics().heightPixels / 8;
+                  getSystemService(WindowManager.class).addView(button, lp);
+              }
+
+              private void toggle() {
+                  running = !running;
+                  run++;
+                  button.setText(running ? "■" : "▶");
+                  key = "";
+                  batch.clear();
+                  if (running) capture(run);
+              }
+
+              private void later(int id, long ms, Runnable r) {
+                  handler.postDelayed(() -> { if (running && id == run) r.run(); }, ms);
+              }
+
+              private void capture(int id) {
+                  takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                      @Override
+                      public void onSuccess(ScreenshotResult result) {
+                          Bitmap hw = Bitmap.wrapHardwareBuffer(result.getHardwareBuffer(), result.getColorSpace());
+                          Bitmap b = hw.copy(Bitmap.Config.ARGB_8888, false);
+                          result.getHardwareBuffer().close();
+                          if (!running || id != run) return;
+                          int w = b.getWidth(), h = b.getHeight();
+                          int[] px = new int[w * h];
+                          b.getPixels(px, 0, w, 0, 0, w, h);
+                          plan(id, rec.read(px, w, h));
+                      }
+                      @Override
+                      public void onFailure(int error) {
+                          later(id, 1000, () -> capture(id));
+                      }
+                  });
+              }
+
+              private void plan(int id, List<Recognizer.Letter> found) {
+                  if (found.size() < 3 || found.size() > 8) {   // деңгей арасы немесе жарнама
+                      later(id, 1200, () -> capture(id));
+                      return;
+                  }
+                  letters = found;
+                  char[] c = new char[found.size()];
+                  for (int i = 0; i < c.length; i++) c[i] = found.get(i).c;
+                  Arrays.sort(c);
+                  if (!key.equals(new String(c))) {
+                      key = new String(c);
+                      tried.clear();
+                      toast("Әріптер: " + key);
+                  }
+                  for (String w : words) {
+                      if (batch.size() == 5) break;
+                      if (!tried.contains(w) && path(w) != null) batch.add(w);
+                  }
+                  if (batch.isEmpty()) {
+                      tried.clear();
+                      later(id, 3000, () -> capture(id));
+                  } else {
+                      swipe(id);
+                  }
+              }
+
+              private Path path(String word) {
+                  if (word.length() > letters.size()) return null;
+                  boolean[] used = new boolean[letters.size()];
+                  Path p = new Path();
+                  for (int k = 0; k < word.length(); k++) {
+                      int hit = -1;
+                      for (int i = 0; i < used.length && hit < 0; i++)
+                          if (!used[i] && letters.get(i).c == word.charAt(k)) hit = i;
+                      if (hit < 0) return null;
+                      used[hit] = true;
+                      Recognizer.Letter l = letters.get(hit);
+                      if (k == 0) p.moveTo(l.x, l.y); else p.lineTo(l.x, l.y);
+                  }
+                  return p;
+              }
+
+              private void swipe(int id) {
+                  String word = batch.poll();
+                  if (word == null) { later(id, 500, () -> capture(id)); return; }
+                  GestureDescription g = new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(path(word), 0, 90L * word.length()))
+                          .build();
+                  boolean sent = dispatchGesture(g, new GestureResultCallback() {
+                      @Override
+                      public void onCompleted(GestureDescription d) {
+                          tried.add(word);
+                          later(id, 120, () -> swipe(id));
+                      }
+                      @Override
+                      public void onCancelled(GestureDescription d) {
+                          batch.clear();
+                          later(id, 1000, () -> capture(id));
+                      }
+                  }, null);
+                  if (!sent) { batch.clear(); later(id, 1000, () -> capture(id)); }
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+              @Override public void onInterrupt() {}
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  if (button != null) getSystemService(WindowManager.class).removeView(button);
+                  super.onDestroy();
+              }
+          }
+          FILE_END
+          mkdir -p app/src/main/java/kz/wordbot
+          cat > app/src/main/java/kz/wordbot/MainActivity.java <<'FILE_END'
+          package kz.wordbot;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  Button b = new Button(this);
+                  b.setText("Арнайы мүмкіндіктерден WordBot қосу");
+                  b.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  setContentView(b);
+              }
+          }
+          FILE_END
+      - name: Dictionaries
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fsSL https://raw.githubusercontent.com/first20hours/google-10000-english/master/google-10000-english-no-swears.txt -o app/src/main/assets/common.txt
+          curl -fsSL https://raw.githubusercontent.com/dwyl/english-words/master/words_alpha.txt -o app/src/main/assets/all.txt
+      - run: gradle assembleDebug --no-daemon
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk WordBot.apk
+          gh release create "v${{ github.run_number }}" WordBot.apk --repo "$GITHUB_REPOSITORY" --title "WordBot"
