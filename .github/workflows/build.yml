@@ -175,8 +175,9 @@ jobs:
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final Recognizer rec = new Recognizer();
               private final List<String> words = new ArrayList<>();
-              private final Set<String> tried = new HashSet<>();
+              private final List<String> candidates = new ArrayList<>();   // осы әріптерден шығатын сөздер
               private final ArrayDeque<String> batch = new ArrayDeque<>();
+              private int commonCount, next;
               private List<Recognizer.Letter> letters;
               private String key = "";
               private Button button;
@@ -205,7 +206,7 @@ jobs:
                           String line;
                           while ((line = in.readLine()) != null) {
                               String w = line.trim().toUpperCase(Locale.ROOT);
-                              if (w.length() >= 3) unique.add(w);
+                              if (w.length() >= 3 && unique.add(w) && file.equals("common.txt")) commonCount++;
                           }
                       } catch (IOException e) {
                           toast("Сөздік оқылмады");
@@ -268,19 +269,26 @@ jobs:
                   Arrays.sort(c);
                   if (!key.equals(new String(c))) {
                       key = new String(c);
-                      tried.clear();
+                      next = 0;
+                      candidates.clear();
+                      List<String> rare = new ArrayList<>();
+                      for (int i = 0; i < words.size(); i++) {
+                          String w = words.get(i);
+                          if (path(w) == null) continue;
+                          if (i < commonCount) candidates.add(w); else rare.add(w);
+                      }
+                      candidates.addAll(new ArrayList<>(candidates));   // жиі сөздер екі рет сызылады
+                      candidates.addAll(rare);
                       toast("Әріптер: " + key);
                   }
-                  for (String w : words) {
-                      if (batch.size() == 5) break;
-                      if (!tried.contains(w) && path(w) != null) batch.add(w);
+                  if (candidates.isEmpty()) {
+                      key = "";
+                      later(id, 1500, () -> capture(id));
+                      return;
                   }
-                  if (batch.isEmpty()) {
-                      tried.clear();
-                      later(id, 3000, () -> capture(id));
-                  } else {
-                      swipe(id);
-                  }
+                  if (next >= candidates.size()) next = 0;   // бәрі біткен соң басынан қайталау
+                  while (batch.size() < 5 && next < candidates.size()) batch.add(candidates.get(next++));
+                  swipe(id);
               }
 
               private Path path(String word) {
@@ -303,13 +311,13 @@ jobs:
                   String word = batch.poll();
                   if (word == null) { later(id, 500, () -> capture(id)); return; }
                   GestureDescription g = new GestureDescription.Builder()
-                          .addStroke(new GestureDescription.StrokeDescription(path(word), 0, 90L * word.length()))
+                          .addStroke(new GestureDescription.StrokeDescription(path(word), 0, 110L * word.length()))
                           .build();
                   boolean sent = dispatchGesture(g, new GestureResultCallback() {
                       @Override
                       public void onCompleted(GestureDescription d) {
-                          tried.add(word);
-                          later(id, 120, () -> swipe(id));
+                          // ойын анимациясы кезінде келесі сөзді елемейді, сондықтан сәл күтеміз
+                          later(id, 450, () -> swipe(id));
                       }
                       @Override
                       public void onCancelled(GestureDescription d) {
