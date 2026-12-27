@@ -201,6 +201,10 @@ jobs:
                       }
                   }
                   Set<String> unique = new LinkedHashSet<>();
+                  // екі әріпті сөздер
+                  unique.addAll(Arrays.asList(("OF TO IN ON IS IT AT AS BE BY DO GO HE ME MY NO OR SO UP US WE AN AM IF "
+                          + "OH OX HI AH HA EM MA PA YE YO ED EX AD AX ID LO PI RE").split(" ")));
+                  commonCount = unique.size();
                   for (String file : new String[] { "common.txt", "all.txt" }) {
                       try (BufferedReader in = new BufferedReader(new InputStreamReader(getAssets().open(file)))) {
                           String line;
